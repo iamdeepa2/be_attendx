@@ -2,6 +2,7 @@ import json
 
 from django.test import TestCase
 
+from .testutils import sign_in
 from .models import Attendance, Classroom, Student, Subject, Teacher, TeachingAssignment
 
 
@@ -21,8 +22,10 @@ class TeacherScopeTests(TestCase):
             TeachingAssignment.objects.create(classroom=room, teacher=owner, subject=self.subjects[i])
         self.rooms[0].teachers.add(self.other)
         TeachingAssignment.objects.create(classroom=self.rooms[0], teacher=self.other, subject=self.subjects[2])
+        sign_in(self, self.teacher)
 
     def context(self, room, teacher=None):
+        sign_in(self, teacher or self.teacher)
         return self.client.get(f"/teachers/{(teacher or self.teacher).id}/classrooms/{room.id}/")
 
     def payload(self, **changes):
@@ -31,10 +34,12 @@ class TeacherScopeTests(TestCase):
                 "date": "2026-09-29", "present": True, **changes}
 
     def mark(self, **changes):
+        sign_in(self, self.teacher)
         return self.client.post("/attendance/", json.dumps(self.payload(**changes)), content_type="application/json")
 
     def test_picker_is_dynamic_for_each_teacher_and_classroom(self):
         for teacher, indices in [(self.teacher, [0, 1]), (self.other, [0, 2])]:
+            sign_in(self, teacher)
             response = self.client.get(f"/teachers/{teacher.id}/classrooms/").json()
             self.assertEqual([r["id"] for r in response["classrooms"]], [self.rooms[i].id for i in indices])
         for i in (0, 1):

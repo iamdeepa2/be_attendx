@@ -1,21 +1,35 @@
 import json
 
-from django.core.exceptions import ObjectDoesNotExist
-from django.db import IntegrityError
-from django.db.models import Count, Exists, F, OuterRef, Q
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.core.validators import validate_email
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q
 from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
+from django.utils import timezone
 from django.utils.dateparse import parse_date
+from django.views.decorators.csrf import csrf_exempt
 
+from .auth import (
+    USER_MODELS,
+    hash_password,
+    issue_token,
+    require_role,
+    revoke_tokens,
+    verify_password,
+)
 from .models import (
-    Admin,
     Attendance,
+    AuthToken,
     Classroom,
+    Notice,
     Student,
     Subject,
     Teacher,
     TeachingAssignment,
 )
+
+MIN_PASSWORD_LENGTH = 6
+MAX_NOTICE_PHOTO_CHARS = 3_000_000  # ~2 MB image once base64-encoded
 
 
 def ok(message="", **extra):
@@ -34,20 +48,32 @@ def method_not_allowed():
     return fail("Method not allowed.", 405)
 
 
+def forbidden(message="You do not have permission to do that."):
+    return fail(message, 403)
+
+
 def read_body(request):
     try:
-        return json.loads(request.body or b"{}")
+        data = json.loads(request.body or b"{}")
     except (ValueError, TypeError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def read_id(data, key):
     value = data.get(key)
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
         return int(value)
     except (ValueError, TypeError):
+        return None
+
+
+def read_date(value):
+    try:
+        return parse_date(value or "")
+    except (TypeError, ValueError):
         return None
 
 
@@ -56,6 +82,14 @@ def get_or_none(model, pk):
         return model.objects.get(id=pk)
     except (ObjectDoesNotExist, TypeError, ValueError):
         return None
+
+
+def valid_email(email):
+    try:
+        validate_email(email)
+        return True
+    except ValidationError:
+        return False
 
 
 def person_row(person):
@@ -81,9 +115,23 @@ def attendance_row(record):
         "subject_name": record.subject.name,
         "teacher_name": record.teacher.name if record.teacher_id else None,
         "classroom_id": record.classroom_id,
+        "classroom_name": record.classroom.name if record.classroom_id else None,
         "date": record.date,
         "present": record.present,
     }
+
+
+def profile(role, user):
+    return {
+        "user_id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "phone": getattr(user, "phone", "") or "",
+        "user_type": role,
+    }
+
+
+# ---------------------------------------------------------------- sessions
 
 
 @csrf_exempt
@@ -92,37 +140,64 @@ def login(request):
         return method_not_allowed()
 
     data = read_body(request)
-    user_type = data.get("user_type")
-    if user_type != "admin":
-        return fail("Only admin accounts can sign in.", 403)
+    role = data.get("user_type")
+    model = USER_MODELS.get(role)
+    if model is None:
+        return fail("Choose the admin, teacher or student portal.")
 
-    user = Admin.objects.filter(
-        email=data.get("email"), password=data.get("password")
-    ).first()
+    email = (data.get("email") or "").strip()
+    password = data.get("password") or ""
+    if not email or not password:
+        return fail("Enter your email and password.")
 
-    if user is None:
-        return fail("Invalid email or password")
+    user = model.objects.filter(email__iexact=email).first()
+    if user is None or not verify_password(user, password):
+        return fail("Invalid email or password.")
 
-    return ok(user_id=user.id, name=user.name, user_type=user_type)
+    return ok(f"Welcome, {user.name}.", token=issue_token(role, user), **profile(role, user))
 
 
-@csrf_exempt
-def student_register(request):
+@require_role()
+def me(request):
+    if request.method != "GET":
+        return method_not_allowed()
+    return ok(**profile(request.auth.role, request.auth.user))
+
+
+@require_role()
+def logout(request):
+    if request.method != "POST":
+        return method_not_allowed()
+    request.auth.token.delete()
+    return ok("Signed out.")
+
+
+@require_role()
+def change_password(request):
+    if request.method != "POST":
+        return method_not_allowed()
     data = read_body(request)
-    try:
-        Student.objects.create(
-            name=data["name"],
-            email=data["email"],
-            password=data["password"],
-        )
-    except IntegrityError:
-        return fail("A student with this email already exists.")
-    return ok()
+    user = request.auth.user
+    if not verify_password(user, data.get("current_password") or ""):
+        return fail("Your current password is incorrect.")
+    new = data.get("new_password") or ""
+    if len(new) < MIN_PASSWORD_LENGTH:
+        return fail(f"Use at least {MIN_PASSWORD_LENGTH} characters for the new password.")
+    user.password = hash_password(new)
+    user.save(update_fields=["password"])
+    # Sign out every other device; keep this session.
+    AuthToken.objects.filter(
+        user_type=request.auth.role, user_id=user.id
+    ).exclude(id=request.auth.token.id).delete()
+    return ok("Password updated.")
+
+
+# ---------------------------------------------------------------- admin CRUD
 
 
 def crud(request, model, *, label, name_label, contact=False,
          unique_name=False, classroom_field=None, order_by=None,
-         list_rows=None, on_duplicate=None):
+         list_rows=None, on_duplicate=None, role=None):
 
     if request.method == "GET":
         rows = model.objects.all()
@@ -149,15 +224,33 @@ def crud(request, model, *, label, name_label, contact=False,
             model, data, label, name_label,
             contact=contact,
             unique_name=unique_name,
+            role=role,
         )
 
     if request.method == "DELETE":
-        deleted, _ = model.objects.filter(id=read_id(data, "id")).delete()
+        object_id = read_id(data, "id")
+        deleted, _ = model.objects.filter(id=object_id).delete()
         if not deleted:
             return not_found(f"{label} not found.")
+        if role:
+            revoke_tokens(role, object_id)
         return ok(f"{label} deleted")
 
     return method_not_allowed()
+
+
+def contact_errors(data, *, require_password):
+    email = (data.get("email") or "").strip()
+    if not email:
+        return "Enter an email."
+    if not valid_email(email):
+        return "Enter a valid email address."
+    if len((data.get("phone") or "").strip()) > 15:
+        return "Use at most 15 characters for the contact number."
+    password = data.get("password") or ""
+    if (require_password or password) and len(password) < MIN_PASSWORD_LENGTH:
+        return f"Use a password of at least {MIN_PASSWORD_LENGTH} characters."
+    return None
 
 
 def create_record(model, data, label, name_label, *, contact, unique_name,
@@ -167,8 +260,10 @@ def create_record(model, data, label, name_label, *, contact, unique_name,
         return fail(f"Enter a {name_label}.")
 
     email = (data.get("email") or "").strip() if contact else ""
-    if contact and not email:
-        return fail("Enter an email.")
+    if contact:
+        error = contact_errors(data, require_password=True)
+        if error:
+            return fail(error)
 
     if on_duplicate:
         reply = on_duplicate(model, email)
@@ -182,8 +277,8 @@ def create_record(model, data, label, name_label, *, contact, unique_name,
     if contact:
         fields.update(
             email=email,
-            phone=data.get("phone", ""),
-            password=data["password"],
+            phone=(data.get("phone") or "").strip(),
+            password=hash_password(data["password"]),
         )
     try:
         obj = model.objects.create(**fields)
@@ -198,7 +293,7 @@ def create_record(model, data, label, name_label, *, contact, unique_name,
     return ok(f"{label} added", id=obj.id)
 
 
-def update_record(model, data, label, name_label, *, contact, unique_name):
+def update_record(model, data, label, name_label, *, contact, unique_name, role):
     obj = get_or_none(model, data.get("id"))
     if obj is None:
         return not_found(f"{label} not found.")
@@ -210,20 +305,25 @@ def update_record(model, data, label, name_label, *, contact, unique_name):
     if unique_name and model.objects.filter(name__iexact=name).exclude(id=obj.id).exists():
         return fail(f"A {label.lower()} with this name already exists.")
 
+    password_changed = False
     if contact:
-        email = (data.get("email") or "").strip()
-        if not email:
-            return fail("Enter an email.")
-        obj.email = email
-        obj.phone = data.get("phone", obj.phone)
+        error = contact_errors(data, require_password=False)
+        if error:
+            return fail(error)
+        obj.email = data["email"].strip()
+        if "phone" in data:
+            obj.phone = (data.get("phone") or "").strip()
         if data.get("password"):
-            obj.password = data["password"]
+            obj.password = hash_password(data["password"])
+            password_changed = True
 
     obj.name = name
     try:
         obj.save()
     except IntegrityError:
         return fail(f"A {label.lower()} with this email already exists.")
+    if password_changed and role:
+        revoke_tokens(role, obj.id)
     return ok(f"{label} updated")
 
 
@@ -257,44 +357,70 @@ def classroom_rows(classrooms):
             "student_count": c.student_count,
             "teacher_count": c.teacher_count,
             "subject_count": c.subject_count,
+            "assignment_count": c.assignment_count,
         }
         for c in classrooms.annotate(
             student_count=Count("students", distinct=True),
             teacher_count=Count("teachers", distinct=True),
             subject_count=Count("subjects", distinct=True),
+            assignment_count=Count("teaching_assignments", distinct=True),
         ).order_by("id")
     ]
 
 
-@csrf_exempt
+def student_rows(students):
+    rooms = Prefetch("classrooms", queryset=Classroom.objects.order_by("name"))
+    return [
+        {**person_row(s), "classrooms": [name_row(c) for c in s.classrooms.all()]}
+        for s in students.order_by("name").prefetch_related(rooms)
+    ]
+
+
+def teacher_rows(teachers):
+    rooms = Prefetch("classrooms", queryset=Classroom.objects.order_by("name"))
+    return [
+        {
+            **person_row(t),
+            "classrooms": [name_row(c) for c in t.classrooms.all()],
+            "assignment_count": t.assignment_count,
+        }
+        for t in teachers.annotate(
+            assignment_count=Count("teaching_assignments", distinct=True)
+        ).prefetch_related(rooms)
+    ]
+
+
+@require_role("admin")
 def students(request):
     return crud(
         request, Student,
         label="Student", name_label="name",
         contact=True, classroom_field="students",
+        list_rows=student_rows, role="student",
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def teachers(request):
     return crud(
         request, Teacher,
         label="Teacher", name_label="name",
         contact=True, classroom_field="teachers",
         order_by="name", on_duplicate=existing_teacher_reply,
+        list_rows=teacher_rows, role="teacher",
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def subjects(request):
     return crud(
         request, Subject,
         label="Subject", name_label="subject name",
-        unique_name=True, classroom_field="subjects",
+        unique_name=True, classroom_field="subjects", order_by="name",
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def classrooms(request):
     return crud(
         request, Classroom,
@@ -314,7 +440,7 @@ def teaching_for(classroom, teacher, classroom_subjects):
     return assigned, available
 
 
-@csrf_exempt
+@require_role("admin")
 def classroom_detail(request, classroom_id):
     if request.method != "GET":
         return method_not_allowed()
@@ -413,28 +539,28 @@ def membership(request, classroom_id, model, field, id_key, label):
     return ok(f"{obj.name} removed from {classroom.name}.")
 
 
-@csrf_exempt
+@require_role("admin")
 def classroom_students(request, classroom_id):
     return membership(
         request, classroom_id, Student, "students", "student_id", "Student"
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def classroom_teachers(request, classroom_id):
     return membership(
         request, classroom_id, Teacher, "teachers", "teacher_id", "Teacher"
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def classroom_subjects(request, classroom_id):
     return membership(
         request, classroom_id, Subject, "subjects", "subject_id", "Subject"
     )
 
 
-@csrf_exempt
+@require_role("admin")
 def classroom_teacher_subjects(request, classroom_id, teacher_id):
     classroom = get_or_none(Classroom, classroom_id)
     if classroom is None:
@@ -496,6 +622,40 @@ def assign_subject(classroom, teacher, subject):
     return ok(f"{subject.name} assigned to {teacher.name} in {classroom.name}.")
 
 
+@require_role("admin")
+def assignments(request):
+    """Every active teacher-subject-classroom link, for the assignment overview."""
+    if request.method != "GET":
+        return method_not_allowed()
+    rows = (
+        TeachingAssignment.objects.filter(
+            classroom__teachers__id=F("teacher_id"),
+            subject__classrooms__id=F("classroom_id"),
+        )
+        .select_related("classroom", "teacher", "subject")
+        .order_by("classroom__name", "subject__name", "teacher__name")
+        .distinct()
+    )
+    return JsonResponse(
+        [
+            {
+                "id": a.id,
+                "classroom_id": a.classroom_id,
+                "classroom_name": a.classroom.name,
+                "teacher_id": a.teacher_id,
+                "teacher_name": a.teacher.name,
+                "subject_id": a.subject_id,
+                "subject_name": a.subject.name,
+            }
+            for a in rows
+        ],
+        safe=False,
+    )
+
+
+# ---------------------------------------------------------------- teacher portal
+
+
 def active_teaching(teacher_id):
     return TeachingAssignment.objects.filter(
         teacher_id=teacher_id,
@@ -504,27 +664,47 @@ def active_teaching(teacher_id):
     )
 
 
-@csrf_exempt
+def own_or_admin(request, role, user_id):
+    auth = request.auth
+    return auth.is_admin() or (auth.role == role and auth.id == user_id)
+
+
+@require_role("admin", "teacher")
 def teacher_classrooms(request, teacher_id):
     if request.method != "GET":
         return method_not_allowed()
+    if not own_or_admin(request, "teacher", teacher_id):
+        return forbidden("You can only view your own classes.")
     teacher = get_or_none(Teacher, teacher_id)
     if teacher is None:
         return not_found("Teacher not found.")
+    active = active_teaching(teacher_id)
     rooms = Classroom.objects.filter(
-        id__in=active_teaching(teacher_id).values("classroom_id")
-    ).order_by("name")
+        id__in=active.values("classroom_id")
+    ).annotate(student_count=Count("students", distinct=True)).order_by("name")
+    subject_counts = {}
+    for classroom_id in active.values_list("classroom_id", flat=True):
+        subject_counts[classroom_id] = subject_counts.get(classroom_id, 0) + 1
     return ok(
         teacher_id=teacher.id,
         teacher_name=teacher.name,
-        classrooms=[name_row(c) for c in rooms],
+        classrooms=[
+            {
+                **name_row(c),
+                "student_count": c.student_count,
+                "subject_count": subject_counts.get(c.id, 0),
+            }
+            for c in rooms
+        ],
     )
 
 
-@csrf_exempt
+@require_role("admin", "teacher")
 def teacher_classroom(request, teacher_id, classroom_id):
     if request.method != "GET":
         return method_not_allowed()
+    if not own_or_admin(request, "teacher", teacher_id):
+        return forbidden("You can only view your own classes.")
     assignments = active_teaching(teacher_id).filter(classroom_id=classroom_id)
     if not assignments.exists():
         return fail("No teaching assignment for this classroom.", 403)
@@ -533,9 +713,13 @@ def teacher_classroom(request, teacher_id, classroom_id):
     return ok(
         teacher_id=teacher_id,
         classroom_id=classroom.id,
+        classroom_name=classroom.name,
         subjects=[name_row(s) for s in subjects],
         students=[person_row(s) for s in classroom.students.order_by("name")],
     )
+
+
+# ---------------------------------------------------------------- student portal
 
 
 def student_classrooms(student):
@@ -552,15 +736,17 @@ def classroom_scoped_attendance(student, classrooms):
             Q(classroom__in=classrooms)
             | Q(classroom__isnull=True, subject__classrooms__in=classrooms)
         )
-        .select_related("subject", "teacher", "student")
+        .select_related("subject", "teacher", "student", "classroom")
         .distinct()
     )
 
 
-@csrf_exempt
+@require_role("admin", "student")
 def student_dashboard(request, student_id):
     if request.method != "GET":
         return method_not_allowed()
+    if not own_or_admin(request, "student", student_id):
+        return forbidden("You can only view your own dashboard.")
 
     student = get_or_none(Student, student_id)
     if student is None:
@@ -571,11 +757,11 @@ def student_dashboard(request, student_id):
     subjects_by_teacher = {}
     assignments = TeachingAssignment.objects.filter(
         classroom__in=classrooms
-    ).select_related("subject")
+    ).select_related("subject").order_by("subject__name")
     for a in assignments:
-        subjects_by_teacher.setdefault(a.teacher_id, []).append(
-            {"id": a.subject_id, "name": a.subject.name}
-        )
+        rows = subjects_by_teacher.setdefault(a.teacher_id, [])
+        if all(row["id"] != a.subject_id for row in rows):
+            rows.append({"id": a.subject_id, "name": a.subject.name})
 
     teachers, teacher_ids = [], set()
     subjects, subject_ids = [], set()
@@ -604,71 +790,249 @@ def student_dashboard(request, student_id):
     )
 
 
-@csrf_exempt
-def records(request):
-    if request.method == "POST":
-        data = read_body(request)
-        if not isinstance(data, dict):
-            return fail("Provide an attendance record.")
-        teacher_id = read_id(data, "teacher_id")
-        classroom_id = read_id(data, "classroom_id")
-        subject_id = read_id(data, "subject_id")
-        student_id = read_id(data, "student_id")
-        if None in (teacher_id, classroom_id, subject_id, student_id):
-            return fail("Teacher, classroom, subject and student are required.")
-        if not active_teaching(teacher_id).filter(
-            classroom_id=classroom_id, subject_id=subject_id
-        ).exists():
-            return fail("You are not assigned to teach this subject in this classroom.", 403)
-        if not Student.objects.filter(id=student_id, classrooms__id=classroom_id).exists():
-            return fail("Student is not enrolled in the selected classroom.", 403)
-        try:
-            date = parse_date(data.get("date", ""))
-        except (TypeError, ValueError):
-            date = None
-        if date is None or not isinstance(data.get("present"), bool):
-            return fail("Provide a valid date and a boolean attendance status.")
-        Attendance.objects.create(
-            teacher_id=teacher_id,
-            student_id=student_id,
-            subject_id=subject_id,
-            classroom_id=classroom_id,
-            date=date,
-            present=data["present"],
-        )
-        return ok()
+# ---------------------------------------------------------------- attendance
 
-    if request.method != "GET":
-        return method_not_allowed()
 
-    teacher = request.GET.get("teacher_id")
-    student = request.GET.get("student_id")
-    classroom = request.GET.get("classroom_id")
+def apply_record_filters(rows, params):
+    """Narrow attendance by subject, classroom, exact date or a date range."""
+    for key in ("date", "from_date", "to_date"):
+        if params.get(key) and read_date(params.get(key)) is None:
+            return None, f"Use YYYY-MM-DD for {key.replace('_', ' ')}."
+    if params.get("subject_id"):
+        rows = rows.filter(subject_id=params["subject_id"])
+    if params.get("classroom_id"):
+        rows = rows.filter(classroom_id=params["classroom_id"])
+    if params.get("date"):
+        rows = rows.filter(date=read_date(params["date"]))
+    if params.get("from_date"):
+        rows = rows.filter(date__gte=read_date(params["from_date"]))
+    if params.get("to_date"):
+        rows = rows.filter(date__lte=read_date(params["to_date"]))
+    return rows, None
 
-    if student and not classroom:
-        student_row = get_or_none(Student, student)
-        rows = classroom_scoped_attendance(
-            student_row, student_classrooms(student_row) if student_row else []
-        )
+
+def teacher_scoped(rows, teacher_id):
+    assignments = active_teaching(teacher_id).filter(
+        classroom_id=OuterRef("classroom_id"), subject_id=OuterRef("subject_id")
+    )
+    enrolled = Student.objects.filter(
+        id=OuterRef("student_id"), classrooms__id=OuterRef("classroom_id")
+    )
+    return rows.filter(teacher_id=teacher_id).filter(Exists(assignments), Exists(enrolled))
+
+
+def list_records(request):
+    params = request.GET
+    auth = request.auth
+    base = Attendance.objects.select_related("subject", "teacher", "student", "classroom")
+
+    if auth.role == "student":
+        rows = classroom_scoped_attendance(auth.user, student_classrooms(auth.user))
+    elif auth.role == "teacher":
+        rows = teacher_scoped(base, auth.id)
     else:
-        rows = Attendance.objects.select_related("subject", "teacher", "student")
+        teacher = params.get("teacher_id")
+        student = params.get("student_id")
+        if student and not params.get("classroom_id"):
+            student_row = get_or_none(Student, student)
+            rows = classroom_scoped_attendance(
+                student_row, student_classrooms(student_row) if student_row else []
+            )
+        else:
+            rows = base
+        if teacher:
+            teacher_row = get_or_none(Teacher, teacher)
+            if teacher_row is None:
+                return not_found("Teacher not found.")
+            rows = teacher_scoped(rows, teacher_row.id)
+        if student:
+            rows = rows.filter(student_id=student)
 
-    if teacher:
-        teacher_row = get_or_none(Teacher, teacher)
-        if teacher_row is None:
-            return not_found("Teacher not found.")
-        assignments = active_teaching(teacher_row.id).filter(
-            classroom_id=OuterRef("classroom_id"), subject_id=OuterRef("subject_id")
-        )
-        enrolled = Student.objects.filter(
-            id=OuterRef("student_id"), classrooms__id=OuterRef("classroom_id")
-        )
-        rows = rows.filter(teacher_id=teacher_row.id).filter(
-            Exists(assignments), Exists(enrolled)
-        )
-    if student:
-        rows = rows.filter(student_id=student)
-    if classroom:
-        rows = rows.filter(classroom_id=classroom)
-
+    rows, error = apply_record_filters(rows, params)
+    if error:
+        return fail(error)
+    rows = rows.order_by("-date", "-id")
     return JsonResponse([attendance_row(a) for a in rows], safe=False)
+
+
+def save_records(request):
+    """Save one class's attendance for a subject and day.
+
+    Accepts either {"records": [{"student_id", "present"}, ...]} or a single
+    {"student_id", "present"}. Marking the same student, subject, classroom
+    and date again updates the existing record instead of duplicating it.
+    """
+    if request.auth.role != "teacher":
+        return forbidden("Only teachers can record attendance.")
+    teacher_id = request.auth.id
+    data = read_body(request)
+
+    claimed = data.get("teacher_id")
+    if claimed not in (None, "") and read_id(data, "teacher_id") != teacher_id:
+        return forbidden("You can only record attendance under your own account.")
+
+    classroom_id = read_id(data, "classroom_id")
+    subject_id = read_id(data, "subject_id")
+    if None in (classroom_id, subject_id):
+        return fail("Choose a classroom and a subject.")
+
+    if not active_teaching(teacher_id).filter(
+        classroom_id=classroom_id, subject_id=subject_id
+    ).exists():
+        return forbidden("You are not assigned to teach this subject in this classroom.")
+
+    date = read_date(data.get("date"))
+    if date is None:
+        return fail("Provide a valid date.")
+    if date > timezone.localdate():
+        return fail("Attendance cannot be recorded for a future date.")
+
+    entries = data.get("records")
+    if entries is None:
+        entries = [{"student_id": data.get("student_id"), "present": data.get("present")}]
+    if not isinstance(entries, list) or not entries:
+        return fail("Provide at least one attendance record.")
+
+    marks = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return fail("Each record needs a student and a status.")
+        student_id = read_id(entry, "student_id")
+        if student_id is None or not isinstance(entry.get("present"), bool):
+            return fail("Each record needs a student and a present/absent status.")
+        if student_id in marks:
+            return fail("A student appears more than once in this sheet.")
+        marks[student_id] = entry["present"]
+
+    enrolled = set(
+        Student.objects.filter(
+            id__in=marks.keys(), classrooms__id=classroom_id
+        ).values_list("id", flat=True)
+    )
+    if enrolled != set(marks):
+        return forbidden("Student is not enrolled in the selected classroom.")
+
+    created = updated = 0
+    with transaction.atomic():
+        for student_id, present in marks.items():
+            _, was_created = Attendance.objects.update_or_create(
+                student_id=student_id,
+                subject_id=subject_id,
+                classroom_id=classroom_id,
+                date=date,
+                defaults={"teacher_id": teacher_id, "present": present, "method": "manual"},
+            )
+            if was_created:
+                created += 1
+            else:
+                updated += 1
+
+    count = created + updated
+    noun = "student" if count == 1 else "students"
+    return ok(f"Attendance saved for {count} {noun}.", created=created, updated=updated)
+
+
+@require_role()
+def records(request):
+    if request.method == "GET":
+        return list_records(request)
+    if request.method == "POST":
+        return save_records(request)
+    return method_not_allowed()
+
+
+# ---------------------------------------------------------------- notices
+
+
+AUDIENCE_FOR_ROLE = {"student": "Students", "teacher": "Teachers"}
+
+
+def notice_row(notice):
+    return {
+        "id": notice.id,
+        "title": notice.title,
+        "message": notice.message,
+        "audience": notice.audience,
+        "photo": notice.photo,
+        "published": notice.published,
+        "date": timezone.localtime(notice.created_at).date().isoformat(),
+        "created_at": notice.created_at.isoformat(),
+    }
+
+
+def notice_fields(data, partial):
+    """Validate notice input, returning (fields, error)."""
+    fields = {}
+    if not partial or "title" in data:
+        title = (data.get("title") or "").strip()
+        if not title:
+            return None, "Add a title for the notice."
+        if len(title) > 200:
+            return None, "Keep the title under 200 characters."
+        fields["title"] = title
+    if not partial or "message" in data:
+        fields["message"] = (data.get("message") or "").strip()
+    if not partial or "audience" in data:
+        audience = data.get("audience") or "Everyone"
+        if audience not in Notice.AUDIENCES:
+            return None, "Choose Everyone, Students or Teachers as the audience."
+        fields["audience"] = audience
+    if not partial or "photo" in data:
+        photo = data.get("photo") or ""
+        if photo and not str(photo).startswith("data:image/"):
+            return None, "Attach the photo as an image."
+        if len(photo) > MAX_NOTICE_PHOTO_CHARS:
+            return None, "Choose a photo under 2 MB."
+        fields["photo"] = photo
+    if not partial or "published" in data:
+        published = data.get("published", True)
+        if not isinstance(published, bool):
+            return None, "Published must be true or false."
+        fields["published"] = published
+    return fields, None
+
+
+@require_role()
+def notices(request):
+    auth = request.auth
+    if request.method == "GET":
+        rows = Notice.objects.all()
+        if not auth.is_admin():
+            rows = rows.filter(
+                published=True,
+                audience__in=["Everyone", AUDIENCE_FOR_ROLE.get(auth.role, "")],
+            )
+        return JsonResponse([notice_row(n) for n in rows], safe=False)
+
+    if request.method == "POST":
+        if not auth.is_admin():
+            return forbidden("Only admins can publish notices.")
+        fields, error = notice_fields(read_body(request), partial=False)
+        if error:
+            return fail(error)
+        notice = Notice.objects.create(**fields)
+        return ok("Notice published." if notice.published else "Notice saved.", notice=notice_row(notice))
+
+    return method_not_allowed()
+
+
+@require_role("admin")
+def notice_detail(request, notice_id):
+    notice = get_or_none(Notice, notice_id)
+    if notice is None:
+        return not_found("Notice not found.")
+
+    if request.method == "PUT":
+        fields, error = notice_fields(read_body(request), partial=True)
+        if error:
+            return fail(error)
+        for key, value in fields.items():
+            setattr(notice, key, value)
+        notice.save()
+        return ok("Notice updated.", notice=notice_row(notice))
+
+    if request.method == "DELETE":
+        notice.delete()
+        return ok("Notice deleted.")
+
+    return method_not_allowed()
