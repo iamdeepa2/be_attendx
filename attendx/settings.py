@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -83,7 +84,13 @@ DATABASES = {
     }
 }
 
-if os.environ.get("DB_SSL_MODE"):
+if os.environ.get("DB_ENGINE", "").lower() == "sqlite":
+    # Local development / CI without MySQL.
+    DATABASES["default"] = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": BASE_DIR / os.environ.get("DB_SQLITE_FILE", "db.sqlite3"),
+    }
+elif os.environ.get("DB_SSL_MODE"):
     DATABASES["default"]["OPTIONS"] = {
         "use_pure": True,
         "ssl_disabled": False,
@@ -109,8 +116,15 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# How long a sign-in token stays valid.
+AUTH_TOKEN_TTL_DAYS = int(os.environ.get("AUTH_TOKEN_TTL_DAYS", "30"))
+
 CORS_ALLOWED_ORIGINS = os.environ.get(
     "CORS_ALLOWED_ORIGINS",
     "http://localhost:5173,http://127.0.0.1:5173,"
     "https://attendxdemo.vercel.app",
 ).split(",")
+
+if len(sys.argv) > 1 and sys.argv[1] == "test":
+    # Fast hashing keeps the test suite quick; production uses Django's default.
+    PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]

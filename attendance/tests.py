@@ -3,6 +3,9 @@ import json
 from django.db import transaction
 from django.test import TestCase
 
+from .auth import is_hashed
+from .testutils import sign_in
+
 from .models import (
     Admin,
     Student,
@@ -14,7 +17,7 @@ from .models import (
 )
 
 
-class AdminOnlyLoginTests(TestCase):
+class LoginTests(TestCase):
 
     def setUp(self):
         self.admin = Admin.objects.create(
@@ -29,8 +32,8 @@ class AdminOnlyLoginTests(TestCase):
             password="teacher@248",
         )
 
-    def post(self, path, body):
-        return self.client.post(path, json.dumps(body), content_type="application/json")
+    def post(self, path, body, **extra):
+        return self.client.post(path, json.dumps(body), content_type="application/json", **extra)
 
     def post_login(self, email, password, user_type):
         return self.post("/login/", {
@@ -39,29 +42,37 @@ class AdminOnlyLoginTests(TestCase):
             "user_type": user_type,
         })
 
-    def test_admin_can_sign_in(self):
-        response = self.post_login("admin@gmail.com", "admin@248", "admin")
-        self.assertEqual(response.status_code, 200)
-        body = json.loads(response.content)
-        self.assertTrue(body["success"])
-        self.assertEqual(body["user_id"], self.admin.id)
-        self.assertEqual(body["name"], self.admin.name)
-        self.assertEqual(body["user_type"], "admin")
+    def test_every_portal_can_sign_in_and_gets_a_token(self):
+        for user, password, role in (
+            (self.admin, "admin@248", "admin"),
+            (self.teacher, "teacher@248", "teacher"),
+            (self.student, "student@248", "student"),
+        ):
+            with self.subTest(role=role):
+                response = self.post_login(user.email, password, role)
+                self.assertEqual(response.status_code, 200)
+                body = json.loads(response.content)
+                self.assertTrue(body["success"])
+                self.assertEqual(body["user_id"], user.id)
+                self.assertEqual(body["name"], user.name)
+                self.assertEqual(body["user_type"], role)
+                self.assertEqual(len(body["token"]), 64)
 
-    def test_admin_login_rejects_a_wrong_password(self):
+    def test_login_is_case_insensitive_on_email(self):
+        response = self.post_login("ADMIN@gmail.com", "admin@248", "admin")
+        self.assertEqual(response.status_code, 200)
+
+    def test_wrong_password_is_rejected(self):
         response = self.post_login("admin@gmail.com", "nope", "admin")
         self.assertEqual(response.status_code, 400)
         self.assertFalse(json.loads(response.content)["success"])
+        self.assertNotIn("token", json.loads(response.content))
 
-    def test_teacher_cannot_sign_in_even_with_valid_credentials(self):
-        response = self.post_login("rahul@gmail.com", "teacher@248", "teacher")
-        self.assertEqual(response.status_code, 403)
-        self.assertFalse(json.loads(response.content)["success"])
-
-    def test_student_cannot_sign_in_even_with_valid_credentials(self):
-        response = self.post_login("deepa@gmail.com", "student@248", "student")
-        self.assertEqual(response.status_code, 403)
-        self.assertFalse(json.loads(response.content)["success"])
+    def test_credentials_only_work_on_their_own_portal(self):
+        response = self.post_login("rahul@gmail.com", "teacher@248", "student")
+        self.assertEqual(response.status_code, 400)
+        response = self.post_login("deepa@gmail.com", "student@248", "admin")
+        self.assertEqual(response.status_code, 400)
 
     def test_unknown_role_is_rejected(self):
         for user_type in (None, "", "root", "Admin"):
@@ -70,13 +81,39 @@ class AdminOnlyLoginTests(TestCase):
                 "password": "admin@248",
                 "user_type": user_type,
             })
-            self.assertEqual(response.status_code, 403, user_type)
+            self.assertEqual(response.status_code, 400, user_type)
             self.assertFalse(json.loads(response.content)["success"], user_type)
+
+    def test_plain_text_password_is_upgraded_to_a_hash_on_sign_in(self):
+        self.post_login("deepa@gmail.com", "student@248", "student")
+        self.student.refresh_from_db()
+        self.assertNotEqual(self.student.password, "student@248")
+        self.assertTrue(is_hashed(self.student.password))
+        # and the hashed password keeps working
+        self.assertEqual(self.post_login("deepa@gmail.com", "student@248", "student").status_code, 200)
+
+    def test_me_and_logout(self):
+        token = json.loads(self.post_login("rahul@gmail.com", "teacher@248", "teacher").content)["token"]
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+        me = self.client.get("/me/", **auth)
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(json.loads(me.content)["user_type"], "teacher")
+
+        self.assertEqual(self.post("/logout/", {}, **auth).status_code, 200)
+        self.assertEqual(self.client.get("/me/", **auth).status_code, 401)
+
+    def test_requests_without_a_token_are_unauthorised(self):
+        self.assertEqual(self.client.get("/me/").status_code, 401)
+        self.assertEqual(self.client.get("/students/").status_code, 401)
+        self.assertEqual(
+            self.client.get("/me/", HTTP_AUTHORIZATION="Bearer not-a-real-token").status_code, 401
+        )
 
 
 class ClassroomEditTests(TestCase):
 
     def setUp(self):
+        sign_in(self)
         self.student = Student.objects.create(
             name="Deepa Pandey", email="deepa@gmail.com", phone="9800000001",
             password="password123",
@@ -312,11 +349,21 @@ class ClassroomEditTests(TestCase):
 class ClassroomTeachingTests(TestCase):
 
     def setUp(self):
+        sign_in(self)
         self.bca2 = Classroom.objects.create(name="BCA 2nd Sem")
         self.bca4 = Classroom.objects.create(name="BCA 4th Sem")
         self.web = Subject.objects.create(name="Web Technology")
         self.scripting = Subject.objects.create(name="Scripting Language")
         self.os = Subject.objects.create(name="Operating System")
+
+    def mark(self, body):
+        """Record attendance as the teacher in the payload, then return to admin."""
+        admin_auth = self.client.defaults.get("HTTP_AUTHORIZATION")
+        sign_in(self, Teacher.objects.get(id=body["teacher_id"]))
+        response = self.post("/attendance/", body)
+        self.client.defaults["HTTP_AUTHORIZATION"] = admin_auth
+        self.assertEqual(response.status_code, 200, response.content)
+        return response
 
     def get(self, path):
         return self.client.get(path)
@@ -447,7 +494,7 @@ class ClassroomTeachingTests(TestCase):
             name="Deepa Pandey", email="deepa@gmail.com", password="password123"
         )
         self.bca2.students.add(student)
-        self.post("/attendance/", {
+        self.mark({
             "teacher_id": bishnu,
             "student_id": student.id,
             "subject_id": self.web.id,
@@ -479,7 +526,7 @@ class ClassroomTeachingTests(TestCase):
         )
         for classroom, subject in ((self.bca2, self.web), (self.bca4, self.scripting)):
             classroom.students.add(student)
-            self.post("/attendance/", {
+            self.mark({
                 "teacher_id": bishnu,
                 "student_id": student.id,
                 "subject_id": subject.id,
@@ -504,7 +551,7 @@ class ClassroomTeachingTests(TestCase):
             name="Deepa Pandey", email="deepa@gmail.com", password="password123"
         )
         self.bca2.students.add(student)
-        self.post("/attendance/", {
+        self.mark({
             "teacher_id": bishnu,
             "student_id": student.id,
             "subject_id": self.web.id,
@@ -541,14 +588,15 @@ class ClassroomTeachingTests(TestCase):
             "password": "teacher@248",
             "user_type": "teacher",
         })
-        self.assertEqual(teacher_login.status_code, 403)
-        self.assertFalse(json.loads(teacher_login.content)["success"])
+        self.assertEqual(teacher_login.status_code, 200)
+        self.assertEqual(json.loads(teacher_login.content)["user_id"], bishnu)
         self.assertEqual(TeachingAssignment.objects.count(), 2)
 
 
 class StudentDashboardScopeTests(TestCase):
 
     def setUp(self):
+        sign_in(self)
         self.bca2 = Classroom.objects.create(name="BCA 2nd Sem")
         self.bca4 = Classroom.objects.create(name="BCA 4th Sem")
         self.bca3 = Classroom.objects.create(name="BCA 3rd Sem")

@@ -3,19 +3,24 @@ from django.db import migrations
 FIELDS = ("method", "session_id")
 
 
-def add_missing_columns(apps, schema_editor):
-    Attendance = apps.get_model("attendance", "Attendance")
-    table = Attendance._meta.db_table
+def existing_columns(schema_editor, table):
     with schema_editor.connection.cursor() as cursor:
-        existing = {
+        return {
             column.name
             for column in schema_editor.connection.introspection.get_table_description(
                 cursor, table
             )
         }
+
+
+def add_missing_columns(apps, schema_editor):
+    Attendance = apps.get_model("attendance", "Attendance")
+    table = Attendance._meta.db_table
     for name in FIELDS:
         field = Attendance._meta.get_field(name)
-        if field.column not in existing:
+        # Re-check each time: SQLite rebuilds the table on add_field, which
+        # can already create the remaining columns.
+        if field.column not in existing_columns(schema_editor, table):
             schema_editor.add_field(Attendance, field)
 
 
